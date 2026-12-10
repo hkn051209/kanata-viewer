@@ -50,6 +50,7 @@
   <button id="btn-talk" type="button">おしゃべり</button>
   <button id="btn-smile" type="button">にっこり</button>
   <button id="btn-bounce" type="button">ぽよん</button>
+  <button id="btn-face" type="button">顔に寄る</button>
 </div>
 
 <script type="module">
@@ -69,8 +70,8 @@ let player = null;
 // ---- pointer follow (target values, smoothed in the render loop) ----
 // Pointer Events に統一し、canvas にポインタキャプチャを取ることで、
 // スマホのドラッグでもジェスチャに奪われず追従するようにする。
-const target = { ax: 0, ay: 0, gx: 0, gy: 0, bx: 0 };
-const cur = { ax: 0, ay: 0, gx: 0, gy: 0, bx: 0 };
+const target = { ax: 0, ay: 0, gx: 0, gy: 0, bx: 0, rz: 0 };
+const cur = { ax: 0, ay: 0, gx: 0, gy: 0, bx: 0, rz: 0 };
 let lastPointerAt = 0;
 let dragging = false;
 function onPoint(x, y) {
@@ -81,6 +82,9 @@ function onPoint(x, y) {
   target.gx = nx * 1.0;         // gaze
   target.gy = -ny * 0.8;
   target.bx = nx * 5;           // slight body follow
+  // Head roll is NOT limited by the model's safe envelope (yaw/pitch are,
+  // see README), so a gentle tilt is what makes "looking sideways" read.
+  target.rz = nx * 10;          // head roll (player multiplies x1.15, clamps ±25)
   lastPointerAt = performance.now();
 }
 canvas.addEventListener("pointerdown", (e) => {
@@ -103,12 +107,19 @@ window.addEventListener("pointermove", (e) => {
 canvas.addEventListener("touchmove", (e) => { e.preventDefault(); }, { passive: false });
 
 // ---- talk (mouth) animation ----
-let talking = false, talkT = 0;
+// NOTE (model constraint): in avatar.k2d the P2L mouth meshes are one big
+// face patch (y≈153..262) whose open-pose grid drags the painted nose
+// shading upward (-10px at open 0.24, -30..-57px at 0.62+), while the
+// separate nose layer stays put -> the brown smear the user photographed.
+// Speech therefore stays in the low range (<= 0.20, nose band -8..-16px)
+// where the mouth crossfade (closed patch alpha 1->0.36) still reads as
+// talking. Full-range 0..1 swinging was the previous version and smeared.
+let talking = false, talkT = 0, talkVal = 0;
+const TALK_MAX = 0.20;
 const btnTalk = document.getElementById("btn-talk");
 btnTalk.addEventListener("click", () => {
   talking = !talking;
   btnTalk.classList.toggle("on", talking);
-  if (!talking && player) player.setParameter("ParamMouthOpenY", 0);
 });
 
 // ---- smile (momentary) ----
@@ -120,6 +131,19 @@ document.getElementById("btn-smile").addEventListener("click", () => {
 // ---- bounce ----
 document.getElementById("btn-bounce").addEventListener("click", () => {
   if (player) player.triggerBounce(1.0);
+});
+
+// ---- face zoom toggle ----
+// The iris only travels a few model px in this model (see README), so at
+// full-body framing neither gaze nor mouth reads. Face mode zooms to 2.8x
+// and auto-frames the head via the player's skeleton overlay (view.y
+// shifts the picture 1:1 in CSS px), which works on any screen size.
+let faceMode = false;
+const btnFace = document.getElementById("btn-face");
+btnFace.addEventListener("click", () => {
+  faceMode = !faceMode;
+  btnFace.classList.toggle("on", faceMode);
+  btnFace.textContent = faceMode ? "全身にもどす" : "顔に寄る";
 });
 
 async function main() {
@@ -155,31 +179,57 @@ async function main() {
     last = now;
 
     // ease pointer-follow back to neutral after 2.5s of no input (not while dragging)
-    if (!dragging && now - lastPointerAt > 2500) { target.ax = 0; target.ay = 0; target.gx = 0; target.gy = 0; target.bx = 0; }
+    if (!dragging && now - lastPointerAt > 2500) { target.ax = 0; target.ay = 0; target.gx = 0; target.gy = 0; target.bx = 0; target.rz = 0; }
     const k = 1 - Math.pow(0.0001, dt); // smooth
-    for (const key of ["ax", "ay", "gx", "gy", "bx"]) cur[key] += (target[key] - cur[key]) * k;
+    for (const key of ["ax", "ay", "gx", "gy", "bx", "rz"]) cur[key] += (target[key] - cur[key]) * k;
     player.setParameter("ParamAngleX", cur.ax);
     player.setParameter("ParamAngleY", cur.ay);
+    player.setParameter("ParamAngleZ", cur.rz);
     player.setParameter("ParamEyeBallX", cur.gx);
     player.setParameter("ParamEyeBallY", cur.gy);
     player.setParameter("ParamBodyAngleX", cur.bx);
 
-    // mouth: pseudo-speech while talking.
-    // 元絵が開いた笑顔基準で、ParamMouthOpenY=1 が原画の開き、0 が閉口。
-    // 閉↔全開をはっきり往復させ、フレーズの切れ目で小休止を入れる。
+    // face zoom: ease zoom, and in face mode keep the head framed at 40%
+    // of the screen height using the skeleton overlay.
+    const goalZoom = faceMode ? 2.8 : 1.12;
+    player.view.zoom += (goalZoom - player.view.zoom) * (1 - Math.exp(-dt * 5));
+    if (faceMode) {
+      try {
+        const lay = player.layout();
+        const sk = player.getSkeletonOverlay();
+        if (lay && sk && sk.headRig) {
+          const cyScreen = lay.top + sk.headRig.center[1] * lay.scale;
+          const want = window.innerHeight * 0.40;
+          player.view.y -= (cyScreen - want) * 0.4;
+          player.view.y = Math.max(-200, Math.min(1800, player.view.y));
+        }
+      } catch (_) {}
+    } else {
+      player.view.y += (30 - player.view.y) * (1 - Math.exp(-dt * 5));
+    }
+
+    // mouth: pseudo-speech while talking, kept in the low range where the
+    // model's mouth patch does not drag the nose shading (see note above).
+    // Syllable shimmer comes mostly from the closed/open patch crossfade.
     if (talking) {
       talkT += dt;
-      const syl = Math.sin(talkT * 12.0) * 0.5 + Math.sin(talkT * 19.7 + 1.3) * 0.3 + Math.sin(talkT * 5.1 + 0.6) * 0.2;
-      let m = Math.pow(Math.max(0, 0.5 + syl), 1.3);
-      const phrase = 0.5 + 0.5 * Math.sin(talkT * 2.2);
-      if (phrase < 0.3) m *= phrase / 0.3;
-      player.setParameter("ParamMouthOpenY", Math.min(1, m));
+      const syl = 0.5 + 0.5 * Math.sin(talkT * 9.3) * (0.62 + 0.38 * Math.sin(talkT * 3.7 + 1.1));
+      let g = 0.5 + 0.5 * Math.sin(talkT * 1.9 + 0.4);       // phrase gate
+      g = g < 0.30 ? (g / 0.30) * 0.25 : 0.25 + 0.75 * ((g - 0.30) / 0.70);
+      const tgt = (0.03 + (TALK_MAX - 0.03) * syl) * (0.35 + 0.65 * g);
+      talkVal += (tgt - talkVal) * (1 - Math.exp(-dt * 16));
+    } else {
+      talkVal += (0 - talkVal) * (1 - Math.exp(-dt * 12));
+      if (talkVal < 0.001) talkVal = 0;
     }
+    player.setParameter("ParamMouthOpenY", talkVal);
     // smile window
     const smiling = now < smileUntil;
     player.setParameter("ParamEyeLSmile", smiling ? 0.85 : 0);
     player.setParameter("ParamEyeRSmile", smiling ? 0.85 : 0);
-    player.setParameter("ParamMouthForm", smiling ? 0.7 : (talking ? 0.18 * Math.sin(talkT * 3.1) : 0));
+    // While talking, MouthForm stays 0: the form axis warps the same face
+    // patch as MouthOpenY, so oscillating it adds to the nose smear.
+    player.setParameter("ParamMouthForm", smiling ? 0.7 : 0);
     player.setParameter("ParamCheek", smiling ? 0.5 : 0);
 
     player.update(dt);

@@ -7,7 +7,7 @@
 <link rel="icon" href="data:,">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; }
+  html, body { height: 100%; overscroll-behavior: none; }
   body {
     font-family: "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
     background: radial-gradient(120% 90% at 50% 0%, #2b3350 0%, #171b2e 55%, #0d0f1c 100%);
@@ -15,7 +15,7 @@
     -webkit-user-select: none; user-select: none;
     touch-action: none;
   }
-  #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
   #status {
     position: fixed; left: 50%; top: 46%; transform: translate(-50%, -50%);
     text-align: center; font-size: 15px; line-height: 1.7; color: #cfd4f5;
@@ -67,23 +67,40 @@ function fail(msg, detail) {
 let player = null;
 
 // ---- pointer follow (target values, smoothed in the render loop) ----
-const target = { ax: 0, ay: 0, gx: 0, gy: 0 };
-const cur = { ax: 0, ay: 0, gx: 0, gy: 0 };
+// Pointer Events に統一し、canvas にポインタキャプチャを取ることで、
+// スマホのドラッグでもジェスチャに奪われず追従するようにする。
+const target = { ax: 0, ay: 0, gx: 0, gy: 0, bx: 0 };
+const cur = { ax: 0, ay: 0, gx: 0, gy: 0, bx: 0 };
 let lastPointerAt = 0;
+let dragging = false;
 function onPoint(x, y) {
   const nx = (x / window.innerWidth) * 2 - 1;   // -1..1
   const ny = (y / window.innerHeight) * 2 - 1;  // -1..1 (down +)
-  target.ax = nx * 14;          // head yaw (deg-ish, player clamps)
-  target.ay = -ny * 8;          // head pitch
-  target.gx = nx * 0.8;         // gaze
-  target.gy = -ny * 0.55;
+  target.ax = nx * 20;          // head yaw (player multiplies x1.45, clamps ±30)
+  target.ay = -ny * 11;         // head pitch (x1.85, clamps ±25)
+  target.gx = nx * 1.0;         // gaze
+  target.gy = -ny * 0.8;
+  target.bx = nx * 5;           // slight body follow
   lastPointerAt = performance.now();
 }
-window.addEventListener("pointermove", (e) => onPoint(e.clientX, e.clientY), { passive: true });
-window.addEventListener("pointerdown", (e) => onPoint(e.clientX, e.clientY), { passive: true });
-window.addEventListener("touchmove", (e) => {
-  if (e.touches.length) onPoint(e.touches[0].clientX, e.touches[0].clientY);
+canvas.addEventListener("pointerdown", (e) => {
+  dragging = true;
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  onPoint(e.clientX, e.clientY);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (e.isPrimary === false) return;
+  onPoint(e.clientX, e.clientY);
+});
+const endDrag = () => { dragging = false; lastPointerAt = performance.now(); };
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+// デスクトップで canvas 外に出た場合の保険
+window.addEventListener("pointermove", (e) => {
+  if (e.pointerType === "mouse" && e.target !== canvas) onPoint(e.clientX, e.clientY);
 }, { passive: true });
+// タッチのスクロール／引っ張り更新でドラッグが中断されないよう保険で止める
+canvas.addEventListener("touchmove", (e) => { e.preventDefault(); }, { passive: false });
 
 // ---- talk (mouth) animation ----
 let talking = false, talkT = 0;
@@ -137,27 +154,32 @@ async function main() {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
 
-    // ease pointer-follow back to neutral after 1.6s of no input
-    if (now - lastPointerAt > 1600) { target.ax = 0; target.ay = 0; target.gx = 0; target.gy = 0; }
+    // ease pointer-follow back to neutral after 2.5s of no input (not while dragging)
+    if (!dragging && now - lastPointerAt > 2500) { target.ax = 0; target.ay = 0; target.gx = 0; target.gy = 0; target.bx = 0; }
     const k = 1 - Math.pow(0.0001, dt); // smooth
-    for (const key of ["ax", "ay", "gx", "gy"]) cur[key] += (target[key] - cur[key]) * k;
+    for (const key of ["ax", "ay", "gx", "gy", "bx"]) cur[key] += (target[key] - cur[key]) * k;
     player.setParameter("ParamAngleX", cur.ax);
     player.setParameter("ParamAngleY", cur.ay);
     player.setParameter("ParamEyeBallX", cur.gx);
     player.setParameter("ParamEyeBallY", cur.gy);
+    player.setParameter("ParamBodyAngleX", cur.bx);
 
-    // mouth: pseudo-speech while talking
+    // mouth: pseudo-speech while talking.
+    // 元絵が開いた笑顔基準で、ParamMouthOpenY=1 が原画の開き、0 が閉口。
+    // 閉↔全開をはっきり往復させ、フレーズの切れ目で小休止を入れる。
     if (talking) {
       talkT += dt;
-      const m = Math.max(0, Math.sin(talkT * 11) * 0.55 + Math.sin(talkT * 23 + 1.3) * 0.35);
+      const syl = Math.sin(talkT * 12.0) * 0.5 + Math.sin(talkT * 19.7 + 1.3) * 0.3 + Math.sin(talkT * 5.1 + 0.6) * 0.2;
+      let m = Math.pow(Math.max(0, 0.5 + syl), 1.3);
+      const phrase = 0.5 + 0.5 * Math.sin(talkT * 2.2);
+      if (phrase < 0.3) m *= phrase / 0.3;
       player.setParameter("ParamMouthOpenY", Math.min(1, m));
-      player.setParameter("ParamA", Math.min(1, m * 0.9));
     }
     // smile window
     const smiling = now < smileUntil;
     player.setParameter("ParamEyeLSmile", smiling ? 0.85 : 0);
     player.setParameter("ParamEyeRSmile", smiling ? 0.85 : 0);
-    player.setParameter("ParamMouthForm", smiling ? 0.7 : 0);
+    player.setParameter("ParamMouthForm", smiling ? 0.7 : (talking ? 0.18 * Math.sin(talkT * 3.1) : 0));
     player.setParameter("ParamCheek", smiling ? 0.5 : 0);
 
     player.update(dt);

@@ -22,6 +22,11 @@ live2d-forge の公式 WebGPU プレイヤーで `avatar.k2d`（首清掃済み�
 - WebGPU 対応ブラウザ必須（Android：最新 Chrome／iPhone：iOS 26 以降 Safari 等）
 - `file://` では動かない。HTTPS または localhost で配信すること（WebGPU はセキュアコンテキスト必須、.k2d の fetch と ES Modules のため）
 
+## 実機フィードバック対応（2026-12-10 第2便）
+- 視線追従：Pointer Events に統一し、canvas に `touch-action: none` とポインタキャプチャを付け、ドラッグ中にジェスチャへ奪われないようにした。追従ゲインも拡大（頭ヨー入力 ±20／視線 ±1.0、体の追従も追加）。Playwright のタッチシミュレーション実測：pointermove 24回発火・pointercancel 0、実効 yaw +26.8／−25.0、pitch +17.4、gazeX +0.92／−0.86。
+- おしゃべり：口パク波形を変更。ParamMouthOpenY は 1＝原画の開いた笑顔、0＝閉口で、閉↔全開を往復＋フレーズ休止入りの波形にした。実測で mouthOpen が 0.000〜1.000 を往復（>0.9 が約11%／<0.1 が約32%のサンプル）。
+- 鼻〜頬の茶色い帯（実機指摘）：PSD 側で確認。頬紅レイヤー（130×42、最大α78の淡いウォッシュ）が帯の位置にあるが、PSD 合成は元絵（clean-rembg.png）と同位置で切り比べて陰影の分布・濃さが一致＝原画どおり。レイヤーのズレや過濃はなし。
+
 ## 検証状況（2026-12-10）
 - ローカル配信（python http.server）＋ Playwright Chromium で検証：
   - モデル読み込み・初期化成功、コンソールエラー／警告ゼロ
